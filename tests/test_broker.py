@@ -2,10 +2,12 @@
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from minikafka.api import create_app
 from minikafka.broker import Broker
+from minikafka.broker import UnexpectedFollowerError
 
 
 def test_produce_consume_and_key_routing(tmp_path: Path) -> None:
@@ -127,3 +129,43 @@ def test_follower_rejects_direct_writes_with_503(tmp_path: Path) -> None:
         assert res.status_code == 503
     finally:
         broker.close()
+
+
+def test_leader_rejects_unconfigured_follower_progress(tmp_path: Path) -> None:
+    broker = Broker(broker_id="b1", data_dir=tmp_path / "b1")
+    try:
+        broker.create_topic("orders", expected_followers={"b2"})
+        with pytest.raises(UnexpectedFollowerError):
+            broker.record_follower_fetch("orders", 0, "unknown-broker", 1)
+    finally:
+        broker.close()
+
+
+def test_replica_role_and_epoch_survive_broker_restart(tmp_path: Path) -> None:
+    data_dir = tmp_path / "b2"
+    broker = Broker(broker_id="b2", data_dir=data_dir)
+    broker.create_topic(
+        "orders",
+        role="follower",
+        leader_url="http://leader:8001",
+    )
+    broker.close()
+
+    restarted = Broker(broker_id="b2", data_dir=data_dir)
+    try:
+        state = restarted.get_partition("orders", 0)
+        assert state.role == "follower"
+        assert state.leader_url == "http://leader:8001"
+
+        restarted.promote_to_leader("orders", 0, expected_followers=set())
+        restarted.close()
+
+        after_promotion = Broker(broker_id="b2", data_dir=data_dir)
+        try:
+            promoted = after_promotion.get_partition("orders", 0)
+            assert promoted.role == "leader"
+            assert promoted.leader_epoch == 2
+        finally:
+            after_promotion.close()
+    finally:
+        restarted.close()

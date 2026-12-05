@@ -1,25 +1,24 @@
 # Mini-Kafka: Replicated Commit Log - System Design
 
-## 1. Overview & Goals
+## 1. Overview & Design Goals
 Unlike a traditional message queue that deletes a message once one worker pops it, a **commit log** appends records sequentially to numbered positions (**offsets**). Multiple independent **consumers** can read the same stream at their own pace and replay history within the retention window.
 
-### Functional Requirements
+### Functional Scope
 - **Produce (Append):** Producers append a message (value + optional key) to a topic/partition and receive the assigned sequential `offset`.
-- **Consume (Fetch):** Consumers fetch records starting from any `offset`; multiple consumer groups read independently without mutating the log.
+- **Consume (Fetch):** Consumers fetch committed records starting from any `offset`; multiple consumer groups read independently without mutating the log.
 - **Consumer Offset Tracking:** Persist committed offsets per consumer group so consumers resume cleanly after restarts.
-- **Replication & Retention:** Replicate partitions across brokers (`RF = 3`) and delete closed log segments past configured age or size thresholds.
+- **Replication & Retention:** Replicate partitions across manually configured leader/follower brokers and support segment deletion by age or total byte budget.
 
-### Non-Functional Requirements
+### Non-Functional Targets
 - **Per-Partition Ordering:** Records within a partition are strictly ordered by offset (trading global cross-partition ordering for horizontal scalability).
-- **Durability:** Committed writes survive single-broker crashes via append-only disk logs and replication.
-- **High Throughput:** Rely on sequential disk appends and reads rather than random disk seeks.
-- **High Availability:** In-sync follower replicas can be promoted to leader if a leader broker fails.
+- **Durability:** Appends flush and call `os.fsync()` on disk, and `acks="all"` waits for replication across configured In-Sync Replicas (`ISR`).
+- **Sequential I/O & Fast Seeks:** Append-only disk writes paired with a sparse offset index (`O(log N)` seek + short scan).
 
 ---
 
-## 2. Capacity & Sizing Estimates
+## 2. Capacity & Sizing Estimates (Target Cluster Model)
 
-### Target Workload Assumptions
+### Reference Workload Assumptions
 - Average write rate: `100,000` messages/sec (`10^5` msgs/sec)
 - Average message size: `1 KB` (`1,000 bytes`)
 - Consumer fan-out (`Read : Write`): `3 : 1` (3 independent consumer services read every message)
@@ -46,7 +45,7 @@ Unlike a traditional message queue that deletes a message once one worker pops i
 
 ## 3. Broker HTTP API (FastAPI)
 
-> **Protocol Trade-off:** This implementation exposes REST/JSON endpoints for simplicity and observability, while keeping on-disk framing binary. Production Kafka uses a custom binary TCP protocol with record-set batching to minimize serialization and HTTP overhead.
+> **Protocol Trade-off:** This implementation exposes REST/JSON endpoints externally for simplicity and observability while keeping on-disk storage binary. Production Kafka uses a custom binary TCP protocol with record-set batching to minimize serialization and HTTP overhead.
 
 | Endpoint | Method | Purpose | Status Codes |
 | :--- | :--- | :--- | :--- |
@@ -57,7 +56,7 @@ Unlike a traditional message queue that deletes a message once one worker pops i
 | `/topics/{topic}/partitions/{pid}/consume` | `GET` | Fetch up to `max_records` below `high_watermark` | `200 OK`, `404 Not Found` |
 | `/consumers/{group}/offsets` | `POST` / `GET` | Commit or fetch durable consumer group offsets | `200 OK` |
 | `/consumers/{group}/assignment` | `GET` | Compute deterministic partition ownership for group members | `200 OK`, `404 Not Found` |
-| `/internal/replicate/{topic}/{pid}` | `GET` | Follower pull endpoint for log replication and HW updates | `200 OK`, `404 Not Found` |
+| `/internal/replicate/{topic}/{pid}` | `GET` | Follower pull endpoint for Base64-safe log replication and HW updates | `200 OK`, `403 Forbidden`, `404 Not Found` |
 | `/internal/promote/{topic}/{pid}` | `POST` | Promote a follower replica to leader with bumped `leader_epoch` | `200 OK`, `404 Not Found` |
 
 ---
@@ -76,7 +75,7 @@ data/
     00000000000000001000.index    # Sparse index for segment 1000
 ```
 
-- **O(1) retention cleanup:** Expired closed segments are unlinked directly from disk via `enforce_retention` without rewriting active data.
+- **O(1) retention cleanup:** Expired closed segments are unlinked directly from disk via `PartitionLog.enforce_retention()` without rewriting active data.
 - **Fast segment selection:** Searching sorted `base_offset` filenames immediately narrows reads to the target segment file.
 
 ### Binary Record Format (29-Byte Big-Endian Header + Payload)
@@ -87,6 +86,7 @@ data/
 +------------+--------+--------+--------------+---------+-----------+-------+-------------+
 ```
 - **CRC32 (`4B`):** Computed over `[Offset .. Value]` to detect silent disk corruption or partial writes (`CorruptRecordError`).
+- **Size bounds:** Keys are bounded to `MAX_KEY_BYTES` (`1 MB`) and values to `MAX_VALUE_BYTES` (`16 MB`).
 
 ### Sparse Index Entry Format (8 Bytes Fixed)
 Written once every `index_interval_bytes` (default `4,096` bytes):
@@ -96,30 +96,30 @@ Written once every `index_interval_bytes` (default `4,096` bytes):
 |  offset - base_offset|  byte offset in .log |
 +----------------------+----------------------+
 ```
-- Binary search (`bisect_right`) locates the nearest indexed byte position `<= target_offset`, reducing tail-offset read latency at offset `9,500` from `18.679 ms` to `0.074 ms` (**254.1x speedup** in local benchmarks).
+- Binary search (`bisect_right`) locates the nearest indexed byte position `<= target_offset`, reducing tail-offset read latency at offset `9,500` from `18.569 ms` to `0.078 ms` (**236.9x speedup** in local benchmarks).
 
 ---
 
-## 5. Replication, ISR & Failover Architecture
+## 5. Replication, ISR & Manual Promotion
 
 ```mermaid
 flowchart LR
     P["Producer\n(key routing, acks=0/1/all,\nproducer_id + seq)"] -->|HTTP POST| L["Leader Broker\n(minikafka.api + Broker)"]
-    L -->|"Append + CRC32 + Sparse Index"| SEG["PartitionLog\n(.log + .index segments)"]
+    L -->|"Append + CRC32 + fsync"| SEG["PartitionLog\n(.log + .index segments)"]
     F1["Follower Broker 1\n(ReplicationWorker)"] -->|"GET /internal/replicate"| L
     F2["Follower Broker 2\n(ReplicationWorker)"] -->|"GET /internal/replicate"| L
     C["Consumer Groups\n(independent offsets)"] -->|"GET /consume (<= HW)\nPOST /consumers/.../offsets"| L
 ```
 
-- **In-Sync Replicas (`ISR`) & High Watermark (`HW`):** Followers pull records from the Leader and report their `next_offset`. The Leader advances `high_watermark` to `min(next_offset across ISR)` and restricts consumer reads to `offset < high_watermark`.
-- **Durability (`acks`):** With `acks="all"`, the Leader rejects writes (`503`) if `len(isr) < min_insync_replicas` and blocks until `high_watermark` surpasses the appended offset.
-- **Idempotency & Failover:** `(producer_id, seq)` deduplicates retried produce requests. On Leader crash, `promote_to_leader` increments `leader_epoch`, and lagging replicas truncate divergent uncommitted suffixes via `truncate_from`.
+- **In-Sync Replicas (`ISR`) & High Watermark (`HW`):** Configured followers pull records from the leader and report their `next_offset` (unconfigured follower IDs are rejected with `403`). The leader advances `high_watermark` to `min(next_offset across ISR)` and gates consumer reads to `offset < high_watermark`.
+- **Acknowledgements (`acks`):** With `acks="all"`, the leader checks `len(isr) >= min_insync_replicas` (`503` otherwise) and waits on a condition variable until `high_watermark` passes the appended offset.
+- **Idempotency:** `(producer_id, seq)` retries are deduplicated using a per-partition in-memory map for the lifetime of the broker process.
+- **Promotion & Truncation:** Calling `/internal/promote` updates the replica role and increments `leader_epoch` (both persisted locally across restarts), and lagging replicas truncate divergent uncommitted suffixes via `truncate_from`.
 
 ---
 
-## 6. CAP Trade-offs & Failure Scenarios
-- **CAP Trade-off:** Pairing `acks="all"` with `min_insync_replicas=2` favors **CP (Consistency over Availability)**, refusing writes rather than risking un-replicated data loss during a partition. Setting `acks="1"` favors **AP** at the risk of losing un-replicated tail records on sudden Leader loss.
-- **Failure Scenarios:**
-  - *Disk corruption / truncated write:* Detected on decode via `CRC32` and frame-length validation (`CorruptRecordError`).
-  - *Follower failure:* Drops from `ISR` after `isr_lag_timeout_ms`; catches up from its persisted `next_offset` upon restart.
-  - *Leader failure:* A synced follower is promoted with a bumped `leader_epoch`, and returning replicas reconcile divergent tails via `truncate_from`.
+## 6. Known Limitations & Failure Boundaries
+- **No Consensus / Automatic Election:** Leader/follower topology is statically configured and promotion is triggered manually; there is no Raft/KRaft quorum, automatic leader election, or fencing of stale leaders.
+- **Append Throughput Trade-off:** Per-record `os.fsync()` guarantees each append reaches disk (`3,139 records/s` locally) rather than batching group commits in the OS page cache.
+- **Startup Recovery:** Intact segments are scanned on startup to rebuild `next_offset`; automatic torn-tail repair on a corrupted final record is not implemented.
+- **Retention Wiring:** `PartitionLog.enforce_retention()` is implemented and tested at the storage layer, and is not scheduled automatically on a background timer by the broker.

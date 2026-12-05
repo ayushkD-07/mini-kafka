@@ -143,3 +143,24 @@ def test_failover_and_divergent_tail_truncation(tmp_path: Path) -> None:
         worker.stop()
         leader.close()
         follower.close()
+
+
+def test_replication_preserves_arbitrary_binary_payloads(tmp_path: Path) -> None:
+    leader, follower, _, _, worker = _make_cluster(tmp_path)
+    try:
+        expected_key = b"user\xff"
+        expected_value = b"event\x00\xfe"
+        leader.get_partition("orders", 0).log.append(
+            key=expected_key,
+            value=expected_value,
+        )
+
+        worker.sync_once()
+        records = follower.get_partition("orders", 0).log.read(0, 1)
+        assert len(records) == 1
+        assert records[0].key == expected_key
+        assert records[0].value == expected_value
+    finally:
+        worker.stop()
+        leader.close()
+        follower.close()

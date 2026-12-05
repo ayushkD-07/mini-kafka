@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import os
 import struct
 import threading
 import time
@@ -25,6 +26,8 @@ BODY_META_SIZE = struct.calcsize(BODY_META_FORMAT)
 #   Relative Offset (4B uint32) | File Position (4B uint32)
 INDEX_ENTRY_FORMAT = ">I I"
 INDEX_ENTRY_SIZE = struct.calcsize(INDEX_ENTRY_FORMAT)
+MAX_KEY_BYTES = 1024 * 1024
+MAX_VALUE_BYTES = 16 * 1024 * 1024
 
 
 class CorruptRecordError(Exception):
@@ -48,6 +51,8 @@ def segment_filename(base_offset: int, ext: str = "log") -> str:
 
 def encode_record(record: Record) -> bytes:
     """Serialize a Record into framed binary bytes with a CRC32 checksum."""
+    if len(record.key) > MAX_KEY_BYTES or len(record.value) > MAX_VALUE_BYTES:
+        raise ValueError("Record key or value exceeds the configured size limit")
     payload = (
         struct.pack(
             BODY_META_FORMAT,
@@ -81,6 +86,8 @@ def decode_record(file_obj: BinaryIO) -> Record | None:
         raise CorruptRecordError(f"Invalid magic byte: {magic:#x}")
     if key_len < 0 or value_len < 0:
         raise CorruptRecordError("Negative key/value length")
+    if key_len > MAX_KEY_BYTES or value_len > MAX_VALUE_BYTES:
+        raise CorruptRecordError("Record key/value length exceeds the supported limit")
 
     body_len = key_len + value_len
     body_bytes = file_obj.read(body_len)
@@ -230,6 +237,9 @@ class Segment:
         start_pos = self._size_bytes
         self._file.write(encoded)
         self._file.flush()
+        # A successful append is intended to survive a process or machine crash.
+        # Group commit can improve throughput later, once this guarantee is tested.
+        os.fsync(self._file.fileno())
         self._size_bytes += len(encoded)
         self.last_offset = record.offset
         if record.timestamp_ms > self.max_timestamp_ms:

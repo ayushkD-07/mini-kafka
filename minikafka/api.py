@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query
@@ -14,6 +15,7 @@ from minikafka.broker import (
     NotLeaderError,
     PartitionNotFoundError,
     TopicNotFoundError,
+    UnexpectedFollowerError,
     assign_partitions,
 )
 
@@ -172,6 +174,8 @@ def create_app(broker: Broker) -> FastAPI:
             state = broker.get_partition(topic, partition_id)
         except (TopicNotFoundError, PartitionNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except UnexpectedFollowerError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
         return {
             "topic": topic,
@@ -183,8 +187,8 @@ def create_app(broker: Broker) -> FastAPI:
                 {
                     "offset": r.offset,
                     "timestamp_ms": r.timestamp_ms,
-                    "key": r.key.decode("utf-8", errors="replace"),
-                    "value": r.value.decode("utf-8", errors="replace"),
+                    "key_b64": base64.b64encode(r.key).decode("ascii"),
+                    "value_b64": base64.b64encode(r.value).decode("ascii"),
                 }
                 for r in records
             ],

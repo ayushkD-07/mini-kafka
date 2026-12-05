@@ -34,6 +34,10 @@ class NotEnoughReplicasError(Exception):
     """Raised when acks='all' cannot be satisfied because ISR < min_insync_replicas."""
 
 
+class UnexpectedFollowerError(Exception):
+    """Raised when an unconfigured broker reports replication progress."""
+
+
 class DuplicateSequenceError(Exception):
     """Raised internally when a producer sends an out-of-order sequence number."""
 
@@ -157,11 +161,60 @@ class Broker:
             meta = json.load(f)
         for topic, info in meta.items():
             num_partitions = int(info["num_partitions"])
-            self._init_topic_locked(topic, num_partitions, persist=False)
+            saved_parts = info.get("partitions", {})
+            first = saved_parts.get("0", {})
+            followers = set(first.get("expected_followers", []))
+            self._init_topic_locked(
+                topic,
+                num_partitions,
+                role=first.get("role", "leader"),
+                leader_url=first.get("leader_url"),
+                expected_followers=followers,
+                min_insync_replicas=int(first.get("min_insync_replicas", 1)),
+                isr_lag_timeout_ms=int(first.get("isr_lag_timeout_ms", 5000)),
+                persist=False,
+            )
+            for pid, state in self._topics[topic].items():
+                part_meta = saved_parts.get(str(pid), first)
+                state.role = part_meta.get("role", state.role)
+                state.leader_url = part_meta.get("leader_url", state.leader_url)
+                state.leader_epoch = int(part_meta.get("leader_epoch", state.leader_epoch))
+                state.expected_followers = set(part_meta.get("expected_followers", followers))
+                state.min_insync_replicas = int(
+                    part_meta.get("min_insync_replicas", state.min_insync_replicas)
+                )
+                state.isr_lag_timeout_ms = int(
+                    part_meta.get("isr_lag_timeout_ms", state.isr_lag_timeout_ms)
+                )
+                # A restarted broker must hear from replicas again before treating
+                # their progress as current. The high watermark is rebuilt by polling.
+                state.isr = {self.broker_id}
+                state.follower_progress = {
+                    fid: FollowerProgress(broker_id=fid)
+                    for fid in state.expected_followers
+                }
+                state.high_watermark = (
+                    state.log.next_offset
+                    if state.role == "leader" and not state.expected_followers
+                    else 0
+                )
 
     def _save_metadata_locked(self) -> None:
         payload = {
-            topic: {"num_partitions": len(parts)}
+            topic: {
+                "num_partitions": len(parts),
+                "partitions": {
+                    str(pid): {
+                        "role": state.role,
+                        "leader_url": state.leader_url,
+                        "leader_epoch": state.leader_epoch,
+                        "expected_followers": sorted(state.expected_followers),
+                        "min_insync_replicas": state.min_insync_replicas,
+                        "isr_lag_timeout_ms": state.isr_lag_timeout_ms,
+                    }
+                    for pid, state in parts.items()
+                },
+            }
             for topic, parts in self._topics.items()
         }
         tmp = self._metadata_path.with_suffix(".tmp")
@@ -375,10 +428,16 @@ class Broker:
         with state.lock:
             if state.role != "leader":
                 return state.high_watermark
+            if follower_id not in state.expected_followers:
+                raise UnexpectedFollowerError(
+                    f"Broker {follower_id!r} is not configured as a follower"
+                )
 
             state.follower_progress[follower_id] = FollowerProgress(
                 broker_id=follower_id,
-                next_offset=follower_next_offset,
+                # A stale replica may report an offset beyond this leader's log.
+                # It must first truncate its divergent tail before counting as caught up.
+                next_offset=min(follower_next_offset, state.log.next_offset),
                 last_fetch_ms=now_ms,
             )
             self._refresh_isr_locked(state, now_ms=now_ms)
@@ -429,6 +488,10 @@ class Broker:
             if not state.expected_followers:
                 state.high_watermark = state.log.next_offset
             state.lock.notify_all()
+        # Persist the role and epoch after releasing the partition lock. Metadata
+        # serialization takes the broker lock and must not invert the lock order.
+        with self._lock:
+            self._save_metadata_locked()
 
     def get_metadata(self, topic: str) -> dict:
         with self._lock:

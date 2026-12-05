@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import threading
 from typing import Callable
 
@@ -82,8 +83,8 @@ class ReplicationWorker:
                     rec = Record(
                         offset=int(item["offset"]),
                         timestamp_ms=int(item["timestamp_ms"]),
-                        key=str(item["key"]).encode("utf-8"),
-                        value=str(item["value"]).encode("utf-8"),
+                        key=base64.b64decode(item["key_b64"], validate=True),
+                        value=base64.b64decode(item["value_b64"], validate=True),
                     )
                     st.log.append_replicated(rec)
                     synced += 1
