@@ -1,4 +1,4 @@
-# Mini-Kafka: Replicated Commit Log — System Design
+# Mini-Kafka: Replicated Commit Log - System Design
 
 ## 1. Overview & Goals
 Unlike a traditional message queue that deletes a message once one worker pops it, a **commit log** appends records sequentially to numbered positions (**offsets**). Multiple independent **consumers** can read the same stream at their own pace and replay history within the retention window.
@@ -31,16 +31,16 @@ Unlike a traditional message queue that deletes a message once one worker pops i
 ### Throughput & Bandwidth (Base-10: `1 MB = 10^6 B`, `1 TB = 10^12 B`)
 | Metric | Formula | Average | Peak (`2x`) |
 | :--- | :--- | :--- | :--- |
-| **Write Throughput** | `100,000 msgs/s × 1,000 B` | `100 MB/s` | `200 MB/s` |
-| **Consumer Read Throughput** | `3 × Write Throughput` | `300 MB/s` | `600 MB/s` |
-| **Internal Replication Bandwidth** | `2 Followers × Write Throughput` | `200 MB/s` | `400 MB/s` |
+| **Write Throughput** | `100,000 msgs/s x 1,000 B` | `100 MB/s` | `200 MB/s` |
+| **Consumer Read Throughput** | `3 x Write Throughput` | `300 MB/s` | `600 MB/s` |
+| **Internal Replication Bandwidth** | `2 Followers x Write Throughput` | `200 MB/s` | `400 MB/s` |
 | **Total Leader Network Egress** | `Consumer Reads + Replication` | `500 MB/s` | `1,000 MB/s` (`1 GB/s`) |
 
 ### Storage & Partition Sizing
-- **1 Day Raw Storage (`1x`):** `100 MB/s × 10^5 s = 10 TB/day` *(exact `86,400 s`: `8.64 TB/day`)*
-- **7-Day Raw Storage (`1x`):** `7 × 10 TB = 70 TB` *(exact: `60.5 TB`)*
-- **7-Day Replicated Storage (`RF = 3`):** `3 × 70 TB = 210 TB` *(exact: `181.4 TB`)*
-- **Minimum Partitions (for peak writes):** `200 MB/s ÷ 50 MB/s per partition = 4 partitions`
+- **1 Day Raw Storage (`1x`):** `100 MB/s x 10^5 s = 10 TB/day` *(exact `86,400 s`: `8.64 TB/day`)*
+- **7-Day Raw Storage (`1x`):** `7 x 10 TB = 70 TB` *(exact: `60.5 TB`)*
+- **7-Day Replicated Storage (`RF = 3`):** `3 x 70 TB = 210 TB` *(exact: `181.4 TB`)*
+- **Minimum Partitions (for peak writes):** `200 MB/s / 50 MB/s per partition = 4 partitions`
 
 ---
 
@@ -118,7 +118,7 @@ flowchart LR
 ---
 
 ## 6. CAP Trade-offs & Failure Scenarios
-- **CAP Trade-off:** Pairing `acks="all"` with `min_insync_replicas=2` favors **CP (Consistency over Availability)**—refusing writes rather than risking un-replicated data loss during a partition. Setting `acks="1"` favors **AP** at the risk of losing un-replicated tail records on sudden Leader loss.
+- **CAP Trade-off:** Pairing `acks="all"` with `min_insync_replicas=2` favors **CP (Consistency over Availability)**, refusing writes rather than risking un-replicated data loss during a partition. Setting `acks="1"` favors **AP** at the risk of losing un-replicated tail records on sudden Leader loss.
 - **Failure Scenarios:**
   - *Disk corruption / truncated write:* Detected on decode via `CRC32` and frame-length validation (`CorruptRecordError`).
   - *Follower failure:* Drops from `ISR` after `isr_lag_timeout_ms`; catches up from its persisted `next_offset` upon restart.

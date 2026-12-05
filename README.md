@@ -1,6 +1,6 @@
 # Mini-Kafka: Replicated Commit Log
 
-A Python + FastAPI implementation of a disk-backed, replicated commit log inspired by Apache Kafka—featuring binary log segmentation, sparse offset indexing, consumer group offset tracking, and Leader–Follower replication.
+A Python + FastAPI implementation of a disk-backed, replicated commit log inspired by Apache Kafka, featuring binary log segmentation, sparse offset indexing, consumer group offset tracking, and Leader-Follower replication.
 
 ## Architecture
 
@@ -17,7 +17,7 @@ flowchart LR
 - **Binary Append-Only Storage (`minikafka/storage.py`):** Length-prefixed binary framing (`29B` big-endian header) with `CRC32` corruption detection, automatic segment rotation, crash recovery, and `O(1)` closed-segment retention cleanup.
 - **Sparse Offset Index (`SparseIndex`):** Maps `(relative_offset -> byte_position)` every `4 KB`, enabling `O(log N)` binary search instead of `O(N)` full-file scans.
 - **Topics, Partitions & Consumer Groups (`minikafka/broker.py`):** `CRC32(key)` partition routing for per-key ordering, round-robin fallback, deterministic partition assignment, and atomic persisted consumer offsets.
-- **Leader–Follower Replication & ISR (`minikafka/replication.py`):** Background pull replication, In-Sync Replica (`ISR`) lag tracking, High Watermark (`HW`) read gating, `acks="all"` durability enforcement, idempotent producer deduplication, and `leader_epoch` failover with divergent-tail truncation.
+- **Leader-Follower Replication & ISR (`minikafka/replication.py`):** Background pull replication, In-Sync Replica (`ISR`) lag tracking, High Watermark (`HW`) read gating, `acks="all"` durability enforcement, idempotent producer deduplication, and `leader_epoch` failover with divergent-tail truncation.
 
 ## Project Structure
 ```text
